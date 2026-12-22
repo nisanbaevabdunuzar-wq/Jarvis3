@@ -8,6 +8,10 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/cache@v4
+        with:
+          path: key.jks
+          key: jarvis-signing-key-v1
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -17,6 +21,7 @@ jobs:
           gradle-version: '8.10.2'
       - name: Loyiha fayllarini yaratish
         run: |
+          [ -f key.jks ] || keytool -genkeypair -keystore key.jks -storepass android -keypass android -alias jarvis -keyalg RSA -keysize 2048 -validity 10000 -dname CN=Jarvis
           mkdir -p app/src/main/java/uz/jarvis app/src/main/res/xml app/src/main/res/values
           cat > settings.gradle <<'EOF'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
@@ -32,12 +37,13 @@ jobs:
           android {
               namespace 'uz.jarvis'
               compileSdk 35
+              signingConfigs { debug { storeFile rootProject.file('key.jks'); storePassword 'android'; keyAlias 'jarvis'; keyPassword 'android' } }
               defaultConfig {
                   applicationId 'uz.jarvis'
                   minSdk 26
                   targetSdk 34
-                  versionCode 3
-                  versionName '3.0'
+                  versionCode 5
+                  versionName '5.0'
               }
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_17
@@ -73,6 +79,7 @@ jobs:
                 <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
                 <meta-data android:name="android.accessibilityservice" android:resource="@xml/acc"/>
               </service>
+              <activity android:name=".SettingsActivity"/>
               <service android:name=".ListenService" android:exported="false" android:foregroundServiceType="microphone"/>
               <service android:name=".NotifyService" android:exported="true"
                   android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
@@ -260,6 +267,9 @@ jobs:
           public class MainActivity extends Activity {
               static MainActivity self;
               private Orb orb;
+              private TextView title;
+              private volatile boolean talking;
+              private android.media.MediaPlayer player;
               private String info = "";
               private final Handler ui = new Handler(Looper.getMainLooper());
               private TextView log;
@@ -269,7 +279,7 @@ jobs:
               private String history = "";
 
               private static final String RULES =
-                  "Sen Jarvis, Android telefondagi oʻzbek tilli yordamchisan. Faqat bitta JSON obyekt qaytar. "
+                  "Sen Android telefondagi oʻzbek tilli yordamchisan. Faqat bitta JSON obyekt qaytar. "
                   + "action: say (text: javob yoki yakun), open_app (name), click (index), type (index, text), "
                   + "scroll (dir: down|up), back, home (ilovadan chiqish), torch (on), alarm (hour, minute), dial (number), "
                   + "call (name yoki number), sms (name yoki number, text; keyin yuborish tugmasini click qil), notifications. "
@@ -285,10 +295,11 @@ jobs:
                   self = this;
                   root.setPadding(32, 64, 32, 32);
                   root.setBackgroundColor(0xFF07111F);
-                  TextView title = new TextView(this);
-                  title.setText("J.A.R.V.I.S");
+                  title = new TextView(this);
+                  
                   title.setTextSize(24);
-                  title.setTextColor(0xFF5EF2D6);
+                  title.setOnClickListener(v -> showChips());
+                  
                   root.addView(title);
                   orb = new Orb(this);
                   orb.setOnClickListener(v -> listen());
@@ -297,7 +308,7 @@ jobs:
                   log = new TextView(this);
                   log.setTextSize(17);
                   log.setTextColor(0xFFE6F1FF);
-                  log.setText("Jarvis tayyor. Avval API kalitni kiriting va Accessibility ni yoqing.\n");
+                  log.setText("Tayyor. Sozlamalarda API kalit va ruxsatlarni tekshiring.\n");
                   ScrollView sv = new ScrollView(this);
                   sv.addView(log);
                   root.addView(sv, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -309,9 +320,7 @@ jobs:
                   button(root, "🎤 Gapirish", this::listen);
                   button(root, "Yuborish", () -> { run(input.getText().toString()); input.setText(""); });
                   button(root, "👂 Fonda tinglash: yoqish / oʻchirish", this::toggleListen);
-                  button(root, "Bildirishnomalarga ruxsat", () -> startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)));
-                  button(root, "API kalit", this::askKey);
-                  button(root, "Accessibility yoqish", () -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+                  button(root, "⚙️ Sozlamalar", () -> startActivity(new Intent(this, SettingsActivity.class)));
                   setContentView(root);
                   requestPermissions(new String[]{"android.permission.RECORD_AUDIO", "android.permission.READ_CONTACTS",
                       "android.permission.CALL_PHONE", "android.permission.POST_NOTIFICATIONS"}, 2);
@@ -339,7 +348,7 @@ jobs:
                   }
               }
 
-              boolean speaking() { return tts != null && tts.isSpeaking(); }
+              boolean speaking() { return talking || (tts != null && tts.isSpeaking()); }
 
               private String[] resolve(String name, String number) {
                   if (!number.isEmpty()) return new String[]{number, name};
@@ -368,11 +377,119 @@ jobs:
                   l.addView(b);
               }
 
-              private void askKey() {
-                  EditText e = new EditText(this);
-                  new AlertDialog.Builder(this).setTitle("Gemini API kalit").setView(e)
-                      .setPositiveButton("Saqlash", (d, w) -> getPreferences(Context.MODE_PRIVATE)
-                          .edit().putString("key", e.getText().toString().trim()).apply()).show();
+              private void askKey() { startActivity(new Intent(this, SettingsActivity.class)); }
+
+              @Override protected void onResume() {
+                  super.onResume();
+                  applyChip();
+              }
+
+              private void applyChip() {
+                  title.setText(Chip.name(this).toUpperCase() + "  ▾");
+                  title.setTextColor(Chip.COLOR[Chip.id(this)]);
+                  orb.color = Chip.COLOR[Chip.id(this)];
+              }
+
+              private void showChips() {
+                  android.app.Dialog d = new android.app.Dialog(this);
+                  d.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setBackgroundColor(0xFF101B2D);
+                  box.setPadding(24, 32, 24, 48);
+                  TextView head = new TextView(this);
+                  head.setText("CHIPNI TANLANG");
+                  head.setTextColor(0xFFE6F1FF);
+                  head.setGravity(android.view.Gravity.CENTER);
+                  box.addView(head);
+                  LinearLayout row = new LinearLayout(this);
+                  for (int i = 0; i < 3; i++) {
+                      final int n = i;
+                      ChipView c = new ChipView(this, Chip.prefs(this).getString("name" + i, Chip.NAME[i]),
+                          Chip.COLOR[i], i == Chip.id(this));
+                      c.setOnClickListener(v -> {
+                          Chip.prefs(this).edit().putInt("chip", n).apply();
+                          applyChip();
+                          d.dismiss();
+                          say(Chip.name(this) + " ulandi.");
+                      });
+                      row.addView(c, new LinearLayout.LayoutParams(0, 420, 1));
+                  }
+                  box.addView(row);
+                  d.setContentView(box);
+                  d.show();
+                  d.getWindow().setLayout(-1, -2);
+                  d.getWindow().setGravity(android.view.Gravity.BOTTOM);
+              }
+
+              void forget() { history = ""; }
+
+              private void speak(String s) {
+                  android.content.SharedPreferences p = Chip.prefs(this);
+                  String key = p.getString("key", "");
+                  if (player != null) { player.release(); player = null; talking = false; }
+                  if (!p.getBoolean("gvoice", true) || key.isEmpty()) { phoneVoice(s); return; }
+                  talking = true;
+                  String voice = p.getString("voice" + Chip.id(this), Chip.VOICE[Chip.id(this)]);
+                  new Thread(() -> {
+                      try {
+                          java.io.File f = natural(s, voice, key);
+                          ui.post(() -> play(f, s));
+                      } catch (Exception e) {
+                          ui.post(() -> { talking = false; add("(Gemini ovozi ishlamadi: " + e.getMessage() + ")"); phoneVoice(s); });
+                      }
+                  }).start();
+              }
+
+              private void phoneVoice(String s) {
+                  tts.setSpeechRate(Chip.prefs(this).getInt("rate", 100) / 100f);
+                  tts.setPitch(Chip.prefs(this).getInt("pitch", 100) / 100f);
+                  tts.speak(s, TextToSpeech.QUEUE_FLUSH, null, "j");
+              }
+
+              private void play(java.io.File f, String s) {
+                  try {
+                      player = new android.media.MediaPlayer();
+                      player.setDataSource(f.getPath());
+                      player.prepare();
+                      player.setOnCompletionListener(m -> talking = false);
+                      player.setOnErrorListener((m, a, b) -> { talking = false; return true; });
+                      player.setPlaybackParams(new android.media.PlaybackParams()
+                          .setSpeed(Chip.prefs(this).getInt("rate", 100) / 100f)
+                          .setPitch(Chip.prefs(this).getInt("pitch", 100) / 100f));
+                      player.start();
+                  } catch (Exception e) { talking = false; phoneVoice(s); }
+              }
+
+              private java.io.File natural(String text, String voice, String key) throws Exception {
+                  String body = new JSONObject()
+                      .put("contents", new JSONArray().put(new JSONObject().put("role", "user")
+                          .put("parts", new JSONArray().put(new JSONObject().put("text", text)))))
+                      .put("generationConfig", new JSONObject()
+                          .put("responseModalities", new JSONArray().put("AUDIO"))
+                          .put("speechConfig", new JSONObject().put("voiceConfig", new JSONObject().put("voice", voice))))
+                      .toString();
+                  HttpURLConnection h = (HttpURLConnection) new URL(
+                      "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash-lite-tts:generateContent").openConnection();
+                  h.setRequestMethod("POST");
+                  h.setRequestProperty("Content-Type", "application/json");
+                  h.setRequestProperty("x-goog-api-key", key);
+                  h.setConnectTimeout(10000);
+                  h.setReadTimeout(30000);
+                  h.setDoOutput(true);
+                  try (OutputStream o = h.getOutputStream()) { o.write(body.getBytes(StandardCharsets.UTF_8)); }
+                  if (h.getResponseCode() >= 400) throw new Exception("API " + h.getResponseCode());
+                  String res;
+                  try (InputStream in = h.getInputStream()) {
+                      res = new java.util.Scanner(in, "UTF-8").useDelimiter("\\A").next();
+                  }
+                  String data = new JSONObject(res).getJSONArray("candidates").getJSONObject(0).getJSONObject("content")
+                      .getJSONArray("parts").getJSONObject(0).getJSONObject("inlineData").getString("data");
+                  java.io.File f = new java.io.File(getCacheDir(), "voice.wav");
+                  try (OutputStream o = new java.io.FileOutputStream(f)) {
+                      o.write(android.util.Base64.decode(data, android.util.Base64.DEFAULT));
+                  }
+                  return f;
               }
 
               private void listen() {
@@ -390,10 +507,10 @@ jobs:
 
               private void add(String s) { ui.post(() -> log.append(s + "\n")); }
 
-              private void say(String s) {
-                  add("Jarvis: " + s);
+              void say(String s) {
+                  add(Chip.name(this) + ": " + s);
                   ui.post(() -> {
-                      tts.speak(s, TextToSpeech.QUEUE_FLUSH, null, "j");
+                      speak(s);
                       Toast.makeText(getApplicationContext(), s, Toast.LENGTH_LONG).show();
                   });
               }
@@ -425,7 +542,7 @@ jobs:
                       JarvisService sv = JarvisService.self;
                       String screen = sv == null ? "(Accessibility oʻchiq)" : sv.screen();
                       if (screen == null) { say("Bu maxfiy ekran (parol yoki bank). Uni oʻzingiz bajaring."); return; }
-                      JSONObject a = ask(key, RULES + "\nSUHBAT TARIXI:\n" + history
+                      JSONObject a = ask(key, "Isming " + Chip.name(this) + ". Xarakter: " + Chip.STYLE[Chip.id(this)] + "\n" + RULES + "\nSUHBAT TARIXI:\n" + history
                           + "\nHOZIR: " + new java.util.Date() + ", batareya "
                           + getSystemService(android.os.BatteryManager.class).getIntProperty(4) + "%"
                           + "\nFOYDALANUVCHI: " + cmd + "\nBAJARILGAN:\n" + done + "\nEKRAN:\n" + screen);
@@ -571,6 +688,7 @@ jobs:
 
           public class Orb extends View {
               boolean active;
+              int color = 0xFF5EF2D6;
               private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
               public Orb(Context c) { super(c); }
 
@@ -578,7 +696,7 @@ jobs:
                   float x = getWidth() / 2f, y = getHeight() / 2f;
                   double t = System.currentTimeMillis() / (active ? 150.0 : 700.0);
                   for (int i = 4; i > 0; i--) {
-                      p.setColor(active ? 0xFFB58CFF : 0xFF5EF2D6);
+                      p.setColor(active ? 0xFFFFFFFF : color);
                       p.setAlpha(230 / (i + 1));
                       c.drawCircle(x, y, 35 + i * 28 + (float) Math.sin(t + i) * 9, p);
                   }
@@ -611,9 +729,6 @@ jobs:
               private final Handler h = new Handler(Looper.getMainLooper());
               private SpeechRecognizer rec;
               private long awakeUntil;
-              private static final Pattern WAKE = Pattern.compile("(jarvis|jarviz|djarvis|jarvi|жарвис|джарвис)[ ,.!]*",
-                  Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
-
               @Override public IBinder onBind(Intent i) { return null; }
 
               @Override public int onStartCommand(Intent i, int flags, int id) {
@@ -621,7 +736,7 @@ jobs:
                   getSystemService(NotificationManager.class).createNotificationChannel(
                       new NotificationChannel("l", "Tinglash", NotificationManager.IMPORTANCE_LOW));
                   Notification n = new Notification.Builder(this, "l").setSmallIcon(android.R.drawable.ic_btn_speak_now)
-                      .setContentTitle("Jarvis tinglayapti").build();
+                      .setContentTitle(Chip.name(this) + " tinglayapti").build();
                   if (Build.VERSION.SDK_INT >= 30) startForeground(1, n, 128);
                   else startForeground(1, n);
                   on = true;
@@ -664,11 +779,13 @@ jobs:
               private void heard(String text) {
                   MainActivity m = MainActivity.self;
                   if (m == null) return;
-                  Matcher w = WAKE.matcher(text);
+                  String n = Chip.name(this);
+                  String words = Pattern.quote(n) + (n.equalsIgnoreCase("Jarvis") ? "|jarviz|djarvis|jarvi|жарвис|джарвис" : "");
+                  Matcher w = Pattern.compile("(" + words + ")[ ,.!]*", Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE).matcher(text);
                   String cmd = null;
                   if (w.find()) {
                       cmd = text.substring(w.end()).trim();
-                      if (cmd.isEmpty()) cmd = "Jarvis";
+                      if (cmd.isEmpty()) cmd = n;
                   } else if (System.currentTimeMillis() < awakeUntil) cmd = text;
                   if (cmd != null) {
                       awakeUntil = System.currentTimeMillis() + 30000;
@@ -706,11 +823,229 @@ jobs:
                       if (title == null || text == null) continue;
                       String line = title + ": " + text;
                       if (line.toLowerCase().matches("(?s).*(kod|code|код|parol|password|пароль).*")) continue;
-         
-          b.append(line).append("; ");
+                      b.append(line).append("; ");
                       if (b.length() > 2000) break;
                   }
                   return b.length() == 0 ? "bildirishnoma yoʻq" : b.toString();
+              }
+          }
+          EOF
+          cat > app/src/main/java/uz/jarvis/Chip.java <<'EOF'
+          package uz.jarvis;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+
+          class Chip {
+              static final String[] NAME = {"Jarvis", "Nova", "Atlas"};
+              static final int[] COLOR = {0xFF5EF2D6, 0xFFB58CFF, 0xFFFFB454};
+              static final String[] VOICE = {"Charon", "Kore", "Puck"};
+              static final String[] STYLE = {
+                  "vazmin, aqlli va xushmuomala yordamchi.",
+                  "quvnoq, samimiy suhbatdosh, fikrini asoslab muhokama qiladi.",
+                  "juda qisqa va aniq gapiradi."};
+
+              static SharedPreferences prefs(Context c) { return c.getSharedPreferences("MainActivity", 0); }
+              static int id(Context c) { return prefs(c).getInt("chip", 0); }
+              static String name(Context c) { return prefs(c).getString("name" + id(c), NAME[id(c)]); }
+          }
+          EOF
+          cat > app/src/main/java/uz/jarvis/SettingsActivity.java <<'EOF'
+          package uz.jarvis;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.widget.*;
+
+          public class SettingsActivity extends Activity {
+              private static final String[] VOICES = {"Charon", "Kore", "Puck", "Zephyr", "Fenrir", "Leda", "Orus", "Aoede",
+                  "Callirrhoe", "Autonoe", "Enceladus", "Iapetus", "Umbriel", "Algieba", "Despina", "Erinome", "Algenib",
+                  "Rasalgethi", "Laomedeia", "Achernar", "Alnilam", "Schedar", "Gacrux", "Pulcherrima", "Achird",
+                  "Zubenelgenubi", "Vindemiatrix", "Sadachbia", "Sadaltager", "Sulafat"};
+              private LinearLayout root;
+              private SharedPreferences p;
+              private EditText name, key;
+              private Spinner voice;
+
+              @Override public void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  p = Chip.prefs(this);
+                  build();
+              }
+
+              private void build() {
+                  int id = Chip.id(this);
+                  root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(40, 60, 40, 60);
+
+                  head("CHIPLAR");
+                  RadioGroup chips = new RadioGroup(this);
+                  for (int i = 0; i < 3; i++) {
+                      RadioButton r = new RadioButton(this);
+                      r.setId(100 + i);
+                      r.setText(p.getString("name" + i, Chip.NAME[i]));
+                      r.setTextColor(Chip.COLOR[i]);
+                      r.setTextSize(18);
+                      chips.addView(r);
+                  }
+                  chips.check(100 + id);
+                  chips.setOnCheckedChangeListener((g, v) -> {
+                      save();
+                      p.edit().putInt("chip", v - 100).apply();
+                      build();
+                  });
+                  root.addView(chips);
+                  text("Chip nomi (shu nom bilan chaqirasiz):");
+                  name = new EditText(this);
+                  name.setText(Chip.name(this));
+                  root.addView(name);
+
+                  head("OVOZ");
+                  Switch g = new Switch(this);
+                  g.setText("Tabiiy Gemini ovozi (internet kerak)");
+                  g.setChecked(p.getBoolean("gvoice", true));
+                  g.setOnCheckedChangeListener((v, on) -> p.edit().putBoolean("gvoice", on).apply());
+                  root.addView(g);
+                  voice = new Spinner(this);
+                  voice.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, VOICES));
+                  String current = p.getString("voice" + id, Chip.VOICE[id]);
+                  for (int i = 0; i < VOICES.length; i++) if (VOICES[i].equals(current)) voice.setSelection(i);
+                  root.addView(voice);
+                  slider("Tezlik", "rate");
+                  slider("Ohang balandligi", "pitch");
+                  button("▶ Ovozni sinash", () -> {
+                      save();
+                      if (MainActivity.self != null) MainActivity.self.say("Salom, men " + Chip.name(this) + ". Sizni eshitaman.");
+                  });
+                  button("Telefon ovozi sozlamalari", () -> open("com.android.settings.TTS_SETTINGS"));
+
+                  head("ICHKI SOZLAMALAR");
+                  text(p.getString("key", "").isEmpty() ? "API kalit kiritilmagan" : "API kalit saqlangan");
+                  key = new EditText(this);
+                  key.setHint("Yangi Gemini API kalit");
+                  key.setInputType(129);
+                  root.addView(key);
+                  button("Accessibility ruxsati", () -> open(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                  button("Bildirishnoma ruxsati", () -> open(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
+                  button("Suhbat xotirasini tozalash", () -> {
+                      if (MainActivity.self != null) MainActivity.self.forget();
+                      Toast.makeText(this, "Tozalandi", Toast.LENGTH_SHORT).show();
+                  });
+                  button("Saqlash va yopish", () -> { save(); finish(); });
+
+                  ScrollView sv = new ScrollView(this);
+                  sv.setBackgroundColor(0xFF07111F);
+                  sv.setFitsSystemWindows(true);
+                  sv.addView(root);
+                  setContentView(sv);
+              }
+
+              private void save() {
+                  SharedPreferences.Editor e = p.edit();
+                  String n = name.getText().toString().trim();
+                  if (n.length() >= 2 && n.length() <= 10) e.putString("name" + Chip.id(this), n);
+                  e.putString("voice" + Chip.id(this), (String) voice.getSelectedItem());
+                  String k = key.getText().toString().trim();
+                  if (!k.isEmpty()) e.putString("key", k);
+                  e.apply();
+              }
+
+              @Override protected void onPause() { save(); super.onPause(); }
+
+              private void open(String action) {
+                  try { startActivity(new Intent(action)); }
+                  catch (Exception e) { Toast.makeText(this, "Ochilmadi", Toast.LENGTH_SHORT).show(); }
+              }
+
+              private void text(String s) {
+                  TextView t = new TextView(this);
+                  t.setText(s);
+                  t.setTextColor(0xFFE6F1FF);
+                  root.addView(t);
+              }
+
+              private void head(String s) {
+                  TextView t = new TextView(this);
+                  t.setText(s);
+                  t.setTextSize(15);
+                  t.setTextColor(Chip.COLOR[Chip.id(this)]);
+                  t.setPadding(0, 40, 0, 10);
+                  root.addView(t);
+              }
+
+              private void button(String s, Runnable r) {
+                  Button b = new Button(this);
+                  b.setText(s);
+                  b.setOnClickListener(v -> r.run());
+                  root.addView(b);
+              }
+
+              private void slider(String label, String pref) {
+                  text(label);
+                  SeekBar s = new SeekBar(this);
+                  s.setMin(50);
+                  s.setMax(150);
+                  s.setProgress(p.getInt(pref, 100));
+                  s.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      public void onProgressChanged(SeekBar b, int v, boolean user) { p.edit().putInt(pref, v).apply(); }
+                      public void onStartTrackingTouch(SeekBar b) {}
+                      public void onStopTrackingTouch(SeekBar b) {}
+                  });
+                  root.addView(s);
+              }
+          }
+          EOF
+          cat > app/src/main/java/uz/jarvis/ChipView.java <<'EOF'
+          package uz.jarvis;
+
+          import android.content.Context;
+          import android.graphics.Canvas;
+          import android.graphics.Paint;
+          import android.view.View;
+
+          public class ChipView extends View {
+              private final String name;
+              private final int color;
+              private final boolean active;
+              private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+              public ChipView(Context c, String name, int color, boolean active) {
+                  super(c);
+                  this.name = name;
+                  this.color = color;
+                  this.active = active;
+              }
+
+              @Override protected void onDraw(Canvas c) {
+                  float w = getWidth(), s = w * 0.66f, l = (w - s) / 2, t = 70;
+                  p.setStyle(Paint.Style.FILL);
+                  p.setColor(color);
+                  p.setAlpha(active ? 255 : 110);
+                  for (int i = 1; i <= 5; i++) {
+                      float o = s * i / 6;
+                      c.drawRect(l + o - 5, t - 24, l + o + 5, t + s + 24, p);
+                      c.drawRect(l - 24, t + o - 5, l + s + 24, t + o + 5, p);
+                  }
+                  p.setColor(0xFF07111F);
+                  c.drawRoundRect(l, t, l + s, t + s, 22, 22, p);
+                  p.setStyle(Paint.Style.STROKE);
+                  p.setStrokeWidth(active ? 8 : 3);
+                  p.setColor(color);
+                  c.drawRoundRect(l, t, l + s, t + s, 22, 22, p);
+                  c.drawCircle(w / 2, t + s / 2, s * 0.22f, p);
+                  p.setStyle(Paint.Style.FILL);
+                  c.drawCircle(w / 2, t + s / 2, s * 0.1f, p);
+                  p.setTextAlign(Paint.Align.CENTER);
+                  p.setTextSize(38);
+                  c.drawText(name.toUpperCase(), w / 2, t + s + 90, p);
+                  if (active) {
+                      p.setTextSize(28);
+                      c.drawText("● FAOL", w / 2, t + s + 135, p);
+                  }
               }
           }
           EOF
